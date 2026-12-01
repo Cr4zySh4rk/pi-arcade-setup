@@ -565,6 +565,12 @@ AUX_MAX_VOLUME_PERCENT="${AUX_MAX_VOLUME_PERCENT:-70}"
 # same. See phase_usb_rom_autoloader.
 ENABLE_USB_ROM_LOADER="${ENABLE_USB_ROM_LOADER:-true}"
 
+# Homebrew Games: custom ES-DE system (roms/homebrew) + run-homebrew.sh dispatcher
+# for .sh/.py/.html/.web games (HTML5 games via run-web-game.sh).
+ENABLE_HOMEBREW_SYSTEM="${ENABLE_HOMEBREW_SYSTEM:-true}"
+# Chromium kiosk (cage) runtime used by Homebrew Games for HTML5 games (.html/.web).
+ENABLE_WEB_GAME_RUNTIME="${ENABLE_WEB_GAME_RUNTIME:-true}"
+
 AUTO_REBOOT_AT_END="${AUTO_REBOOT_AT_END:-true}"
 
 # --------------------------------------------------------------------------
@@ -3645,6 +3651,12 @@ phase_video_rotation_setup() {
     # Select) - unset by default upstream, which is why Start+Select alone
     # did nothing before this (confirmed live on the reference Pi).
     _set_retroarch_key "$all_cfg" "input_quit_gamepad_combo" "4"
+    # Disable the RetroPie-default RetroPad menu combo (6 = L1+R1, i.e.
+    # RB+LB, which opened the RetroArch menu/Quick Menu by accident
+    # during play). 0 = none (INPUT_COMBO_NONE). The menu is still
+    # opened by the pad's own Home/Guide button (autoconfig
+    # input_menu_toggle_btn) or the F1 keyboard key.
+    _set_retroarch_key "$all_cfg" "input_menu_toggle_gamepad_combo" "0"
 
     # See the PANEL_NATIVE_WIDTH/HEIGHT comment above for *why* a manual
     # custom viewport is needed at all - it exists purely to compensate for
@@ -3752,7 +3764,7 @@ phase_video_rotation_setup() {
                 sudo sed -i "/^#include/i input_player${_p}_analog_dpad_mode = \"3\"" "$arcade_cfg"
             fi
         done
-        log "Set video_allow_rotate=true, video_rotation=$RETROARCH_VIDEO_ROTATION, input_player1/2_analog_dpad_mode=3 (Left Analog, Forced) in arcade/retroarch.cfg; input_quit_gamepad_combo=4 (Start+Select) in all/retroarch.cfg"
+        log "Set video_allow_rotate=true, video_rotation=$RETROARCH_VIDEO_ROTATION, input_player1/2_analog_dpad_mode=3 (Left Analog, Forced) in arcade/retroarch.cfg; input_quit_gamepad_combo=4 (Start+Select) and input_menu_toggle_gamepad_combo=0 (RB+LB no longer opens the menu) in all/retroarch.cfg"
     else
         log_warn "arcade/retroarch.cfg not found yet - set video_allow_rotate/video_rotation in all/retroarch.cfg only; the arcade system will still inherit it via #include, but the analog-stick-as-dpad fix (arcade-only) will be skipped"
     fi
@@ -4412,6 +4424,247 @@ PROFEOF
     return 0
 }
 
+# --------------------------------------------------------------------------
+# Homebrew Games: a custom ES-DE system (roms/homebrew) whose entries are
+# launched through ~/scripts/run-homebrew.sh, which dispatches by extension
+# (.sh / .py / .AppImage / .html / .htm / .web). HTML5 games go to the kiosk
+# browser runner ~/scripts/run-web-game.sh. (marker: phase_homebrew_system)
+# --------------------------------------------------------------------------
+
+# The <system> block, shared by phase_custom_retropie_system (which rewrites
+# the whole es_systems.xml) and phase_homebrew_system (which merges it in).
+homebrew_es_system_xml() {
+    cat <<HBXML
+    <system>
+        <name>homebrew</name>
+        <fullname>Homebrew Games</fullname>
+        <path>$PI_HOME/RetroPie/roms/homebrew</path>
+        <extension>.sh .SH .py .PY .html .HTML .htm .HTM .web .WEB .AppImage .appimage</extension>
+        <command>$PI_HOME/scripts/run-homebrew.sh %ROM%</command>
+        <platform>pc</platform>
+        <theme>homebrew</theme>
+    </system>
+HBXML
+}
+
+phase_homebrew_system() {
+    if [ "${ENABLE_HOMEBREW_SYSTEM:-true}" != "true" ]; then
+        log "ENABLE_HOMEBREW_SYSTEM=false, skipping"
+        return 0
+    fi
+    local roms="$PI_HOME/RetroPie/roms/homebrew"
+    local scripts="$PI_HOME/scripts"
+    mkdir -p "$roms" "$scripts" "$PI_HOME/ES-DE/custom_systems" "$PI_HOME/ES-DE/gamelists/homebrew"
+
+    # ---- dispatcher ----
+    cat > "$scripts/run-homebrew.sh" <<'HBDISPATCH'
+#!/bin/bash
+# run-homebrew.sh <rom>   - launcher for the ES-DE "Homebrew Games" system.
+# Dispatches on the file extension:
+#   .sh / .SH            bash <file>, cwd = the file's folder
+#   .py                  python3 <file>, cwd = the file's folder
+#   .AppImage            executed directly (chmod +x'd first)
+#   .html / .htm         ~/scripts/run-web-game.sh <file>   (HTML5 game, kiosk browser)
+#   .web                 text file; first non-empty, non-# line is a path to a game's
+#                        index.html (or its folder), relative to the .web file or
+#                        absolute, optionally followed by ?query, e.g.
+#                            konkan-knuckles/index.html?arcade=1
+#                        The resolved "path/index.html?query" is passed to
+#                        run-web-game.sh as ONE argument (it appends the query to
+#                        the URL it serves/opens).
+# Works as root or as the owner of this script (root re-execs itself via runuser).
+# Log: /tmp/run-homebrew.log. Never touches VT1 except to switch back to it.
+
+LOG=/tmp/run-homebrew.log
+{ : >>"$LOG"; } 2>/dev/null || LOG="/tmp/run-homebrew-$(id -un).log"
+exec >>"$LOG" 2>&1
+echo "=== $(date '+%F %T') run-homebrew: uid=$(id -u) args: $*"
+
+ROM="$1"
+[ -n "$ROM" ] || { echo "no ROM given"; exit 2; }
+
+# running as root -> drop to the account that owns this script
+if [ "$(id -u)" = 0 ]; then
+    U="$(stat -c %U "$0" 2>/dev/null)"; [ -n "$U" ] && [ "$U" != root ] || U=pi
+    exec runuser -u "$U" -- "$0" "$@"
+fi
+
+export HOME="${HOME:-/home/$(id -un)}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export PULSE_RUNTIME_PATH="${PULSE_RUNTIME_PATH:-$XDG_RUNTIME_DIR/pulse}"
+
+SCRIPTS_DIR="$(cd "$(dirname "$0")" && pwd)"
+WEB_RUNNER="$SCRIPTS_DIR/run-web-game.sh"
+
+restore_tty1() { sudo -n chvt 1 >/dev/null 2>&1 || chvt 1 >/dev/null 2>&1 || true; }
+trap restore_tty1 EXIT
+
+[ -e "$ROM" ] || { echo "ROM not found: $ROM"; exit 3; }
+DIR="$(cd "$(dirname "$ROM")" && pwd)"
+BASE="$(basename "$ROM")"
+EXT="${BASE##*.}"; EXT="${EXT,,}"
+cd "$DIR" || exit 3
+
+run_web() {
+    [ -x "$WEB_RUNNER" ] || { echo "missing $WEB_RUNNER"; exit 4; }
+    echo "web: $1"
+    "$WEB_RUNNER" "$1"
+}
+
+case "$EXT" in
+    sh)       bash "$BASE" ;;
+    py)       python3 "$BASE" ;;
+    appimage) chmod +x "$BASE" 2>/dev/null; "./$BASE" ;;
+    html|htm) run_web "$DIR/$BASE" ;;
+    web)
+        TARGET="$(sed -e 's/\r$//' -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$BASE" | head -n1)"
+        TARGET="${TARGET#"${TARGET%%[![:space:]]*}"}"; TARGET="${TARGET%"${TARGET##*[![:space:]]}"}"
+        [ -n "$TARGET" ] || { echo "empty .web file"; exit 5; }
+        P="${TARGET%%\?*}"; Q=""
+        case "$TARGET" in *\?*) Q="?${TARGET#*\?}" ;; esac
+        case "$P" in /*) ;; *) P="$DIR/$P" ;; esac
+        [ -d "$P" ] && P="${P%/}/index.html"
+        [ -f "$P" ] || { echo ".web target not found: $P"; exit 5; }
+        run_web "$P$Q"
+        ;;
+    *) echo "unsupported extension: $BASE"; exit 6 ;;
+esac
+RC=$?
+echo "exit code $RC"
+exit $RC
+HBDISPATCH
+    chmod 755 "$scripts/run-homebrew.sh"
+
+    # ---- placeholder entry (keeps the system visible while it has no games) ----
+    cat > "$roms/How to add games.sh" <<'HBHOWTO'
+#!/bin/bash
+# Placeholder shown so ES-DE lists the Homebrew Games system even when no
+# games have been added yet. Shows an on-screen note for ~15 seconds.
+MSG="Homebrew Games\n\nCopy your games into the 'homebrew' folder\n(roms/homebrew) using the 'Transfer games' tool\nor FTP/SFTP.\n\n  .sh   script that starts a game\n  .py   Python game\n  .html HTML5 game (opens in the kiosk browser)\n  .web  shortcut: text file pointing at a game's\n        index.html, e.g.  mygame/index.html?arcade=1\n\nSee README.txt in that folder for details.\n\nReturning to the menu..."
+TEXT="$(printf '%b' "$MSG")"
+sudo openvt -c 2 -s -w -f -- env TERM=linux bash -c 'dialog --no-collapse --title " Homebrew Games " --infobox "$1" 21 56; sleep 15' _ "$TEXT"
+HBHOWTO
+    chmod 755 "$roms/How to add games.sh"
+
+    cat > "$roms/README.txt" <<'HBREADME'
+HOMEBREW GAMES
+==============
+
+Put your own games in this folder (roms/homebrew) and they show up in the
+"Homebrew Games" system. Copy them with the "Transfer games" tool in the
+RetroPie menu (USB stick), or by FTP/SFTP into  RetroPie/roms/homebrew.
+
+Supported entries
+-----------------
+  *.sh        A shell script that starts your game. It runs with its own folder
+              as the working directory. Make the script launch the game and
+              wait for it to exit.
+  *.py        A Python 3 script (run with python3).
+  *.AppImage  A native AppImage (made executable automatically).
+  *.html      An HTML5 game page, opened full screen in the kiosk web browser.
+  *.web       A tiny text file pointing at a web game folder - the easiest way
+              to add a game that has many files (index.html, images, sound...).
+
+Adding an HTML5 game
+--------------------
+1. Copy the game's folder into this directory, e.g.  my-game/index.html
+2. Next to it create a text file named like the game, "My Game.web", whose
+   first line is the path to the game's index.html (relative to the .web
+   file), optionally followed by a query string:
+
+       my-game/index.html
+       my-game/index.html?arcade=1
+
+   Lines starting with # are ignored.
+
+Adding a script game
+--------------------
+Create "My Game.sh":
+
+       #!/bin/bash
+       exec /path/to/my-game --fullscreen
+
+Notes
+-----
+* "How to add games" is only a placeholder that keeps this system visible
+  while it is empty. You can delete it once you have your own games.
+* Names shown in the menu are the file names; ES-DE can also use scraped
+  media and a gamelist.xml if you want custom names and pictures.
+* Launch log: /tmp/run-homebrew.log
+HBREADME
+
+    # ---- gamelist (nice name + description for the placeholder) ----
+    local gl="$PI_HOME/ES-DE/gamelists/homebrew/gamelist.xml"
+    if [ ! -f "$gl" ]; then
+        cat > "$gl" <<'HBGL'
+<?xml version="1.0"?>
+<gameList>
+	<game>
+		<path>./How to add games.sh</path>
+		<name>How to add games</name>
+		<desc>Copy your own games (.sh, .py, .html, .web) into the homebrew folder with the Transfer games tool or FTP. See README.txt in that folder.</desc>
+	</game>
+</gameList>
+HBGL
+    fi
+
+    # ---- es_systems.xml: merge in the homebrew <system> (keep the others) ----
+    local xml="$PI_HOME/ES-DE/custom_systems/es_systems.xml"
+    local blk
+    blk="$(mktemp)"
+    homebrew_es_system_xml > "$blk"
+    if [ ! -f "$xml" ]; then
+        { echo '<?xml version="1.0"?>'; echo '<systemList>'; cat "$blk"; echo '</systemList>'; } > "$xml"
+    elif ! grep -q '<name>homebrew</name>' "$xml"; then
+        python3 - "$xml" "$blk" <<'HBPY'
+import sys
+xml, blk = sys.argv[1:3]
+s = open(xml).read()
+b = open(blk).read()
+i = s.rfind('</systemList>')
+if i < 0:
+    sys.exit("no </systemList> in " + xml)
+open(xml, 'w').write(s[:i] + b + s[i:])
+HBPY
+    fi
+    rm -f "$blk"
+
+    # ---- theme fallback: reuse the 'ports' (else 'arcade') art for 'homebrew' ----
+    local sysdir d src ext n=0
+    for sysdir in "$PI_HOME"/ES-DE/themes/*/_inc/systems; do
+        [ -d "$sysdir" ] || continue
+        for d in "$sysdir"/*/; do
+            d="${d%/}"
+            compgen -G "$d/homebrew.*" >/dev/null && continue
+            src=""
+            for s in "$d"/ports.* "$d"/arcade.*; do
+                [ -f "$s" ] && { src="$s"; break; }
+            done
+            [ -n "$src" ] || continue
+            ext="${src##*.}"
+            cp "$src" "$d/homebrew.$ext" && n=$((n+1))
+            if [ "$ext" = "xml" ]; then
+                sed -i -e 's|<systemName>[^<]*</systemName>|<systemName>Homebrew Games</systemName>|' \
+                       -e 's|<systemDescription>[^<]*</systemDescription>|<systemDescription>Your own homebrew games - scripts, Python and HTML5 games.</systemDescription>|' \
+                       -e 's|<systemManufacturer>[^<]*</systemManufacturer>|<systemManufacturer>Homebrew</systemManufacturer>|' \
+                       "$d/homebrew.xml"
+                # drop translated variants so they don't override the English text
+                python3 - "$d/homebrew.xml" <<'HBPY2'
+import re, sys
+p = sys.argv[1]
+s = open(p, encoding='utf-8').read()
+s = re.sub(r'\n\s*<language name="[^"]*">.*?</language>', '', s, flags=re.S)
+open(p, 'w', encoding='utf-8').write(s)
+HBPY2
+            fi
+        done
+    done
+    log "Homebrew Games system installed ($n theme asset(s) created)"
+
+    chown -R "$PI_USER:$PI_USER" "$roms" "$scripts/run-homebrew.sh" "$PI_HOME/ES-DE/gamelists/homebrew" "$PI_HOME/ES-DE/custom_systems" 2>/dev/null || true
+    return 0
+}
+
 phase_custom_retropie_system() {
     mkdir -p "$PI_HOME/ES-DE/custom_systems" "$PI_HOME/ES-DE/gamelists/retropie"
 
@@ -4467,6 +4720,7 @@ phase_custom_retropie_system() {
         <platform>ignore</platform>
         <theme>retropie</theme>
     </system>
+$( [ "${ENABLE_HOMEBREW_SYSTEM:-true}" = "true" ] && homebrew_es_system_xml )
 </systemList>
 EOF
 
@@ -12580,6 +12834,313 @@ PYEOF
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# phase_web_game_runtime - HTML5 game runtime for the "Homebrew Games" feature.
+# Chromium kiosk inside the "cage" Wayland compositor on KMS/DRM (no X, no desktop).
+# Installs: cage chromium wlr-randr grim seatd; scripts in $PI_HOME/scripts:
+#   run-web-game.sh, web-game-exit-watcher.py, web-game-server.py
+# Usage (ES-DE/launcher): $PI_HOME/scripts/run-web-game.sh /path/to/index.html
+# Idempotent: safe to run repeatedly.
+# ---------------------------------------------------------------------------
+phase_web_game_runtime() {
+    if [ "$ENABLE_WEB_GAME_RUNTIME" != "true" ]; then
+        log "ENABLE_WEB_GAME_RUNTIME=false, skipping"
+        return 0
+    fi
+    log "Web game runtime: installing cage + chromium (HTML5 games)..."
+    local pkgs="cage chromium wlr-randr grim seatd python3" p missing=""
+    for p in $pkgs; do
+        dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"
+    done
+    if [ -n "$missing" ]; then
+        sudo apt-get update -qq || log_warn "apt-get update failed (continuing)"
+        # shellcheck disable=SC2086
+        if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $missing; then
+            log_warn "Web game runtime: apt install failed for:$missing"
+            return 0
+        fi
+    fi
+
+    # seatd gives cage DRM/input access from a plain console (no logind seat needed);
+    # clients in the 'video' group may use /run/seatd.sock; evdev needs 'input'.
+    sudo systemctl enable --now seatd >/dev/null 2>&1 || log_warn "could not enable seatd"
+    sudo usermod -aG video,input,audio "$PI_USER" 2>/dev/null || true
+
+    mkdir -p "$PI_HOME/scripts"
+
+    cat > "$PI_HOME/scripts/run-web-game.sh" <<'WGEOF'
+#!/bin/bash
+# run-web-game.sh /path/to/index.html
+# Runs an HTML5 game full-screen in Chromium under the cage kiosk compositor (KMS/DRM, no X),
+# blocks until it exits (Escape, Start+Select held 1s, or browser closes), then cleans up.
+# Env: WG_TRANSFORM (wlr-randr output transform: normal|90|180|270; the panel is natively
+#      portrait so it must be rotated to landscape; 90 matches ES-DE --screenrotate 270 (verified by DRM fb dump); flip 90<->270 if the picture is upside down),
+#      WG_DEBUG_PORT (chromium remote debugging port), WG_SEAT_BACKEND
+LOG=/tmp/run-web-game.log
+SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ "$(id -u)" = 0 ]; then
+    # Called as root (e.g. sudo openvt): drop to the pi user, keep the controlling tty.
+    exec runuser -u pi -- env XDG_RUNTIME_DIR=/run/user/1000 \
+        WG_TRANSFORM="${WG_TRANSFORM:-}" WG_DEBUG_PORT="${WG_DEBUG_PORT:-}" "$0" "$@"
+fi
+
+exec >>"$LOG" 2>&1
+echo "=== $(date '+%F %T') run-web-game: $* (uid $(id -u))"
+
+ARG="$1"; QUERY=""
+case "$ARG" in *\?*) QUERY="?${ARG#*\?}"; ARG="${ARG%%\?*}";; esac   # allow path/index.html?arcade=1
+HTML="$ARG"
+if [ -z "$HTML" ] || [ ! -f "$HTML" ]; then echo "no such file: $HTML"; exit 2; fi
+HTML="$(readlink -f "$HTML")"
+ROOT="$(dirname "$HTML")"; FILE="$(basename "$HTML")"
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_SESSION_TYPE=wayland
+export LIBSEAT_BACKEND="${WG_SEAT_BACKEND:-${LIBSEAT_BACKEND:-seatd}}"
+export WLR_NO_HARDWARE_CURSORS=1
+# Audio: force Chromium onto ALSA "default" (arcade_out: volume cap + aux/Bluetooth routing done by
+# arcade-audio-daemon) instead of talking to PipeWire/Pulse, which would bypass that routing.
+export PULSE_SERVER="unix:/nonexistent/web-game-no-pulse"
+export WG_TRANSFORM="${WG_TRANSFORM:-90}"
+
+TMP="$(mktemp -d /tmp/web-game.XXXXXX)"
+# persistent profile so games keep localStorage (high scores) between runs
+PROFILE="${WG_PROFILE:-$HOME/.local/share/web-game-profile}"; mkdir -p "$PROFILE"
+rm -f "$PROFILE"/SingletonLock "$PROFILE"/SingletonCookie "$PROFILE"/SingletonSocket 2>/dev/null
+SRV_PID=""; CAGE_PID=""; WATCH_PID=""
+
+# invisible cursor theme (cage always draws a pointer otherwise): 1x1 transparent Xcursor
+CUR="$TMP/icons/blank/cursors"; mkdir -p "$CUR"
+python3 - "$CUR" <<'PYEOF'
+import struct, sys, os
+d = sys.argv[1]
+img = struct.pack("<IIIIIIIII", 36, 0xfffd0002, 1, 1, 1, 1, 0, 0, 0) + b"\0\0\0\0"
+data = b"Xcur" + struct.pack("<III", 16, 0x10000, 1) + struct.pack("<III", 0xfffd0002, 1, 28) + img
+for n in ("left_ptr", "default", "arrow", "text", "xterm", "pointer", "hand2", "hand1", "crosshair", "wait", "watch", "grab", "grabbing", "move", "not-allowed"):
+    open(os.path.join(d, n), "wb").write(data)
+PYEOF
+printf '[Icon Theme]\nName=blank\n' > "$TMP/icons/blank/index.theme"
+export XCURSOR_PATH="$TMP/icons" XCURSOR_THEME=blank XCURSOR_SIZE=1
+
+cleanup() {
+    trap '' EXIT INT TERM HUP
+    [ -n "$WATCH_PID" ] && kill "$WATCH_PID" 2>/dev/null
+    if [ -n "$CAGE_PID" ]; then
+        kill -TERM -- "-$CAGE_PID" 2>/dev/null
+        for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$CAGE_PID" 2>/dev/null || break; sleep 0.3; done
+        kill -KILL -- "-$CAGE_PID" 2>/dev/null
+    fi
+    [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null
+    # stray browsers started from our private profile
+    pkill -f -- "--user-data-dir=$PROFILE" 2>/dev/null
+    rm -rf "$TMP"
+    # make sure we hand the console back on tty1 (never deallocate it)
+    cur="$(fgconsole 2>/dev/null || sudo -n fgconsole 2>/dev/null)"
+    if [ "$cur" != 1 ]; then sudo -n chvt 1 2>/dev/null || chvt 1 2>/dev/null; fi
+    echo "cleanup done"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# 1. local http server for the game directory
+python3 "$SCRIPTS/web-game-server.py" "$ROOT" "$TMP/port" &
+SRV_PID=$!
+for _ in $(seq 1 50); do [ -s "$TMP/port" ] && break; sleep 0.1; done
+PORT="$(cat "$TMP/port" 2>/dev/null)"
+if [ -z "$PORT" ]; then echo "http server failed to start"; exit 3; fi
+URL="http://127.0.0.1:$PORT/$FILE$QUERY"
+echo "serving $ROOT at $URL"
+
+# 2. kiosk browser inside cage
+CHROMIUM_FLAGS=(--kiosk --ozone-platform=wayland --user-data-dir="$PROFILE"
+    --no-first-run --no-default-browser-check --noerrdialogs --disable-infobars
+    --disable-session-crashed-bubble --disable-translate --password-store=basic
+    --autoplay-policy=no-user-gesture-required --disable-pinch --overscroll-history-navigation=0
+    --disable-features=Translate,MediaRouter --enable-gamepad-button-axis-events
+    --force-device-scale-factor=1 --alsa-output-device=default)
+[ -n "$WG_DEBUG_PORT" ] && CHROMIUM_FLAGS+=(--remote-debugging-port="$WG_DEBUG_PORT")
+BROWSER=chromium; command -v chromium >/dev/null || BROWSER=chromium-browser
+
+# cage has no rotate option: the client rotates the output (wlr-randr) before starting the browser
+setsid cage -d -- bash -c '
+    out="$(wlr-randr 2>/dev/null | awk "NR==1{print \$1}")"
+    [ -n "$out" ] && [ "$WG_TRANSFORM" != normal ] && wlr-randr --output "$out" --transform "$WG_TRANSFORM"
+    exec "$@"' wg "$BROWSER" "${CHROMIUM_FLAGS[@]}" "$URL" </dev/null &
+CAGE_PID=$!
+echo "cage pid $CAGE_PID transform=$WG_TRANSFORM"
+
+# 3. exit combo watcher (Start+Select held 1s, or Escape)
+python3 "$SCRIPTS/web-game-exit-watcher.py" "$CAGE_PID" 1.0 &
+WATCH_PID=$!
+
+wait "$CAGE_PID"
+echo "cage exited rc=$?"
+exit 0
+WGEOF
+
+    cat > "$PI_HOME/scripts/web-game-exit-watcher.py" <<'WGEOF'
+#!/usr/bin/env python3
+"""web-game-exit-watcher: kill a kiosk browser when Start+Select is held ~1s
+on the js0 gamepad (xpad standard: btn 6=Select/Back, 7=Start) or Escape is pressed.
+usage: web-game-exit-watcher.py PID_TO_TERMINATE [hold_seconds]"""
+import os, sys, struct, select, time, glob, signal
+
+target = int(sys.argv[1])
+hold = float(sys.argv[2]) if len(sys.argv) > 2 else 1.0
+COMBO = {6, 7}
+since = None
+jss = {}
+downs = {}
+kbd = {}
+
+def log(m):
+    sys.stderr.write("[watcher] %s\n" % m); sys.stderr.flush()
+
+def kill():
+    log("exit requested, terminating %d" % target)
+    try:
+        os.killpg(target, signal.SIGTERM)
+    except Exception:
+        try: os.kill(target, signal.SIGTERM)
+        except Exception: pass
+    sys.exit(0)
+
+def open_js():
+    for p in sorted(glob.glob("/dev/input/js*")):
+        if p in jss.values(): continue
+        try:
+            jss[os.open(p, os.O_RDONLY | os.O_NONBLOCK)] = p
+        except OSError:
+            pass
+
+def open_kbd():
+    for p in glob.glob("/dev/input/event*"):
+        if p in kbd.values(): continue
+        try:
+            fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+            kbd[fd] = p
+        except OSError:
+            pass
+
+last_scan = 0
+while True:
+    try: os.kill(target, 0)
+    except OSError: sys.exit(0)
+    now = time.time()
+    if now - last_scan > 3 or last_scan == 0:
+        last_scan = now
+        open_js()
+        open_kbd()
+    fds = list(kbd.keys()) + list(jss.keys())
+    timeout = 0.2
+    if since is not None:
+        timeout = max(0.01, min(0.2, since + hold - now))
+    r = select.select(fds, [], [], timeout)[0] if fds else (time.sleep(timeout) or [])
+    for fd in r:
+        try:
+            data = os.read(fd, 8 * 64 if fd in jss else 24 * 32)
+        except OSError:
+            jss.pop(fd, None); kbd.pop(fd, None); downs.pop(fd, None)
+            try: os.close(fd)
+            except OSError: pass
+            continue
+        if fd in jss:
+            down = downs.setdefault(fd, set())
+            for i in range(0, len(data) - 7, 8):
+                _, val, typ, num = struct.unpack("<IhBB", data[i:i+8])
+                if typ & 0x80: continue  # synthetic init
+                if typ == 1:
+                    (down.add if val else down.discard)(num)
+        else:
+            for i in range(0, len(data) - 23, 24):
+                _, _, typ, code, val = struct.unpack("<qqHHi", data[i:i+24])
+                if typ == 1 and code == 1 and val == 1:  # KEY_ESC
+                    kill()
+    if any(COMBO <= d for d in downs.values()):
+        if since is None: since = time.time()
+        elif time.time() - since >= hold: kill()
+    else:
+        since = None
+WGEOF
+
+    cat > "$PI_HOME/scripts/web-game-server.py" <<'WGEOF'
+#!/usr/bin/env python3
+"""web-game-server: serve a game directory on 127.0.0.1 (random port).
+usage: web-game-server.py ROOT_DIR PORT_FILE
+POST /__log appends body to /tmp/web-game-page.log (lets pages report state)."""
+import sys, os, functools
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+
+root, portfile = sys.argv[1], sys.argv[2]
+
+class H(SimpleHTTPRequestHandler):
+    extensions_map = dict(SimpleHTTPRequestHandler.extensions_map, **{
+        ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm",
+        ".json": "application/json", ".ttf": "font/ttf", ".woff": "font/woff", ".woff2": "font/woff2"})
+    def log_message(self, *a): pass
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n).decode("utf-8", "replace")
+        if self.path == "/__log":
+            with open("/tmp/web-game-page.log", "a") as f: f.write(body + "\n")
+        self.send_response(204); self.end_headers()
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(H, directory=root))
+tmp = portfile + ".tmp"
+with open(tmp, "w") as f: f.write(str(srv.server_address[1]))
+os.rename(tmp, portfile)
+srv.serve_forever()
+WGEOF
+
+    chmod 755 "$PI_HOME/scripts/run-web-game.sh" \
+              "$PI_HOME/scripts/web-game-exit-watcher.py" \
+              "$PI_HOME/scripts/web-game-server.py"
+    chown "$PI_USER:$PI_USER" "$PI_HOME/scripts/run-web-game.sh" \
+              "$PI_HOME/scripts/web-game-exit-watcher.py" \
+              "$PI_HOME/scripts/web-game-server.py"
+
+    # Self-test page: orientation arrow, gamepad state, WebAudio beep.
+    mkdir -p "$PI_HOME/RetroPie/roms/homebrew/_test"
+    cat > "$PI_HOME/RetroPie/roms/homebrew/_test/index.html" <<'WGEOF'
+<!doctype html><html><head><meta charset="utf-8"><title>web-game test</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}
+canvas{width:100vw;height:100vh;object-fit:contain;image-rendering:pixelated;display:block}</style></head>
+<body><canvas id="c" width="480" height="270"></canvas><script>
+const c=document.getElementById('c'),x=c.getContext('2d');let ac=null,beeps=0,lastLog=0,keys='';
+function beep(){try{ac=ac||new (window.AudioContext||window.webkitAudioContext)();const o=ac.createOscillator(),g=ac.createGain();
+o.frequency.value=660;g.gain.value=0.2;o.connect(g);g.connect(ac.destination);o.start();o.stop(ac.currentTime+0.25);beeps++;}catch(e){keys='audio err '+e}}
+addEventListener('keydown',e=>{keys=e.key;beep()});
+addEventListener('gamepadconnected',e=>{post('gamepadconnected '+e.gamepad.id+' mapping='+e.gamepad.mapping)});
+let prev={};
+function post(m){try{fetch('/__log',{method:'POST',body:new Date().toISOString()+' '+m})}catch(e){}}
+function draw(){const gps=[...navigator.getGamepads()].filter(g=>g);
+x.fillStyle='#103';x.fillRect(0,0,480,270);x.strokeStyle='#0f0';x.lineWidth=4;x.strokeRect(2,2,476,266);
+x.strokeStyle='#ff0';x.lineWidth=1;x.beginPath();x.moveTo(0,0);x.lineTo(480,270);x.moveTo(480,0);x.lineTo(0,270);x.stroke();
+x.fillStyle='#f33';x.beginPath();x.moveTo(8,8);x.lineTo(60,8);x.lineTo(34,50);x.fill(); // arrow-ish marker top-left
+x.fillStyle='#fff';x.font='bold 16px monospace';x.fillText('TOP-LEFT  ^ UPRIGHT?',70,26);
+x.font='12px monospace';x.fillText('inner '+innerWidth+'x'+innerHeight+' dpr '+devicePixelRatio,10,70);
+x.fillText('gamepads: '+gps.length+'  beeps '+beeps+'  key '+keys,10,86);
+gps.forEach((g,i)=>{const b=g.buttons.map((b,j)=>b.pressed?j:'').filter(v=>v!=='').join(',');
+x.fillText(g.id.slice(0,40)+' map='+g.mapping,10,104+i*48);
+x.fillText('axes '+g.axes.map(a=>a.toFixed(1)).join(' '),10,118+i*48);
+x.fillText('btn '+b,10,132+i*48);
+if(b!==prev[i]){if(b!=='')beep();post('gp'+i+' map='+g.mapping+' btn='+b+' axes='+g.axes.map(a=>a.toFixed(1)))}prev[i]=b});
+if(Date.now()-lastLog>2000){lastLog=Date.now();post('tick gamepads='+gps.length+' '+(gps[0]?gps[0].id+' map='+gps[0].mapping:'')+' inner='+innerWidth+'x'+innerHeight+' ac='+(ac?ac.state:'none'))}
+requestAnimationFrame(draw)}
+draw();
+setTimeout(beep,1500);setInterval(beep,3000);
+</script></body></html>
+WGEOF
+    chown -R "$PI_USER:$PI_USER" "$PI_HOME/RetroPie/roms/homebrew/_test"
+
+    log "Web game runtime ready (run-web-game.sh /path/to/index.html; WG_TRANSFORM=90 default for the portrait DSI panel)."
+    return 0
+}
+
 phase_finalize() {
     # Defensive ownership normalization. Confirmed live on a second
     # reference Pi, across the several separate install_run*.log attempts
@@ -12679,6 +13240,8 @@ main() {
         transfer_games_tool
         manage_games_tool
         bt_audio_output_setup
+        web_game_runtime
+        homebrew_system
         finalize
     )
 
