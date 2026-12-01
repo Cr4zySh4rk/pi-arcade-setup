@@ -274,5 +274,5 @@ Adds a **Homebrew Games** system to ES-DE (`~/RetroPie/roms/homebrew`). Drop you
 | Variable | Default | Description |
 |---|---|---|
 | `ENABLE_HOMEBREW_SYSTEM` | `true` | Create the Homebrew Games ES-DE system, the `run-homebrew.sh` dispatcher, the roms folder with README and the placeholder entry. |
-| `ENABLE_WEB_GAME_RUNTIME` | `true` | Install the Chromium kiosk (`cage`) runtime and `run-web-game.sh` used for HTML5 homebrew games. Exit a web game by holding Start+Select for 1 s (or Esc). |
+| `ENABLE_WEB_GAME_RUNTIME` | `true` | Install the Chromium kiosk (`cage`) runtime and `run-web-game.sh` used for HTML5 homebrew games. Exit a web game with the Home button, by pressing Start+Select together (about 0.3 s), or with Esc. |
 

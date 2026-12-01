@@ -12996,8 +12996,8 @@ for attempt in 1 2 3 4; do
     sleep 0.4
     T0=$(date +%s)
     start_cage
-    # 3. exit combo watcher (Start+Select held 1s, or Escape)
-    python3 "$SCRIPTS/web-game-exit-watcher.py" "$CAGE_PID" 1.0 &
+    # 3. exit watcher: Home button, Start+Select held 0.3s, or Escape
+    python3 "$SCRIPTS/web-game-exit-watcher.py" "$CAGE_PID" 0.3 &
     WATCH_PID=$!
     wait "$CAGE_PID"; RC=$?
     kill "$WATCH_PID" 2>/dev/null
@@ -13012,7 +13012,7 @@ WGEOF
     cat > "$PI_HOME/scripts/web-game-exit-watcher.py" <<'WGEOF'
 #!/usr/bin/env python3
 """web-game-exit-watcher: kill a kiosk browser when Start+Select is held ~1s
-on the js0 gamepad (xpad standard: btn 6=Select/Back, 7=Start) or Escape is pressed.
+on the js0 gamepad (xpad standard: btn 6=Select/Back, 7=Start), when Home/Guide (btn 8) is pressed, or Escape is pressed.
 usage: web-game-exit-watcher.py PID_TO_TERMINATE [hold_seconds]"""
 import os, sys, struct, select, time, glob, signal
 
@@ -13082,6 +13082,7 @@ while True:
                 if typ & 0x80: continue  # synthetic init
                 if typ == 1:
                     (down.add if val else down.discard)(num)
+                    if num == 8 and val: kill()   # Home / Guide button: leave at once
         else:
             for i in range(0, len(data) - 23, 24):
                 _, _, typ, code, val = struct.unpack("<qqHHi", data[i:i+24])
