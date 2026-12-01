@@ -4427,7 +4427,7 @@ PROFEOF
 # --------------------------------------------------------------------------
 # Homebrew Games: a custom ES-DE system (roms/homebrew) whose entries are
 # launched through ~/scripts/run-homebrew.sh, which dispatches by extension
-# (.sh / .py / .AppImage / .html / .htm / .web). HTML5 games go to the kiosk
+# (.sh / .py / .AppImage / .web). HTML5 games (via a .web shortcut) go to the kiosk
 # browser runner ~/scripts/run-web-game.sh. (marker: phase_homebrew_system)
 # --------------------------------------------------------------------------
 
@@ -4439,7 +4439,7 @@ homebrew_es_system_xml() {
         <name>homebrew</name>
         <fullname>Homebrew Games</fullname>
         <path>$PI_HOME/RetroPie/roms/homebrew</path>
-        <extension>.sh .SH .py .PY .html .HTML .htm .HTM .web .WEB .AppImage .appimage</extension>
+        <extension>.sh .SH .py .PY .web .WEB .AppImage .appimage</extension>
         <command>$PI_HOME/scripts/run-homebrew.sh %ROM%</command>
         <platform>pc</platform>
         <theme>homebrew</theme>
@@ -4477,6 +4477,10 @@ phase_homebrew_system() {
 
 LOG=/tmp/run-homebrew.log
 { : >>"$LOG"; } 2>/dev/null || LOG="/tmp/run-homebrew-$(id -un).log"
+# ES-DE reads this command's stdout pipe until EOF and treats EOF as "game finished": it would re-open the
+# display (and spam "Could not queue pageflip") while the game is still running. Keep a duplicate of the
+# original stdout open (fd 3, inherited by every child) so the pipe only closes when everything has exited.
+exec 3>&1
 exec >>"$LOG" 2>&1
 echo "=== $(date '+%F %T') run-homebrew: uid=$(id -u) args: $*"
 
@@ -4540,7 +4544,7 @@ HBDISPATCH
 #!/bin/bash
 # Placeholder shown so ES-DE lists the Homebrew Games system even when no
 # games have been added yet. Shows an on-screen note for ~15 seconds.
-MSG="Homebrew Games\n\nCopy your games into the 'homebrew' folder\n(roms/homebrew) using the 'Transfer games' tool\nor FTP/SFTP.\n\n  .sh   script that starts a game\n  .py   Python game\n  .html HTML5 game (opens in the kiosk browser)\n  .web  shortcut: text file pointing at a game's\n        index.html, e.g.  mygame/index.html?arcade=1\n\nSee README.txt in that folder for details.\n\nReturning to the menu..."
+MSG="Homebrew Games\n\nCopy your games into the 'homebrew' folder\n(roms/homebrew) using the 'Transfer games' tool\nor FTP/SFTP.\n\n  .sh   script that starts a game\n  .py   Python game\n  .web  shortcut: text file pointing at a game's\n        index.html, e.g.  mygame/index.html?arcade=1\n\nSee README.txt in that folder for details.\n\nReturning to the menu..."
 TEXT="$(printf '%b' "$MSG")"
 sudo openvt -c 2 -s -w -f -- env TERM=linux bash -c 'dialog --no-collapse --title " Homebrew Games " --infobox "$1" 21 56; sleep 15' _ "$TEXT"
 HBHOWTO
@@ -4561,13 +4565,13 @@ Supported entries
               wait for it to exit.
   *.py        A Python 3 script (run with python3).
   *.AppImage  A native AppImage (made executable automatically).
-  *.html      An HTML5 game page, opened full screen in the kiosk web browser.
   *.web       A tiny text file pointing at a web game folder - the easiest way
               to add a game that has many files (index.html, images, sound...).
 
 Adding an HTML5 game
 --------------------
 1. Copy the game's folder into this directory, e.g.  my-game/index.html
+   (the folder itself does not show up in the menu, only the .web file).
 2. Next to it create a text file named like the game, "My Game.web", whose
    first line is the path to the game's index.html (relative to the .web
    file), optionally followed by a query string:
@@ -4602,7 +4606,7 @@ HBREADME
 	<game>
 		<path>./How to add games.sh</path>
 		<name>How to add games</name>
-		<desc>Copy your own games (.sh, .py, .html, .web) into the homebrew folder with the Transfer games tool or FTP. See README.txt in that folder.</desc>
+		<desc>Copy your own games (.sh, .py, .AppImage, .web) into the homebrew folder with the Transfer games tool or FTP. See README.txt in that folder.</desc>
 	</game>
 </gameList>
 HBGL
@@ -12962,20 +12966,46 @@ CHROMIUM_FLAGS=(--kiosk --ozone-platform=wayland --user-data-dir="$PROFILE"
 [ -n "$WG_DEBUG_PORT" ] && CHROMIUM_FLAGS+=(--remote-debugging-port="$WG_DEBUG_PORT")
 BROWSER=chromium; command -v chromium >/dev/null || BROWSER=chromium-browser
 
+# wait for the frontend (ES-DE) to let go of the display: it tears its window down a moment AFTER running the
+# launch command, and starting cage before that fails with "Could not make device fd drm master"
+wait_drm_free() {
+    local i holders p
+    for i in $(seq 1 48); do
+        holders=""
+        for p in $(fuser /dev/dri/card* 2>/dev/null); do
+            case "$(cat /proc/$p/comm 2>/dev/null)" in es-de|emulationstatio*) holders="$holders $p";; esac
+        done
+        [ -z "$holders" ] && return 0
+        sleep 0.25
+    done
+    echo "display still held by:$holders (continuing anyway)"
+}
+
 # cage has no rotate option: the client rotates the output (wlr-randr) before starting the browser
-setsid cage -d -- bash -c '
-    out="$(wlr-randr 2>/dev/null | awk "NR==1{print \$1}")"
-    [ -n "$out" ] && [ "$WG_TRANSFORM" != normal ] && wlr-randr --output "$out" --transform "$WG_TRANSFORM"
-    exec "$@"' wg "$BROWSER" "${CHROMIUM_FLAGS[@]}" "$URL" </dev/null &
-CAGE_PID=$!
-echo "cage pid $CAGE_PID transform=$WG_TRANSFORM"
+start_cage() {
+    setsid cage -d -- bash -c '
+        out="$(wlr-randr 2>/dev/null | awk "NR==1{print \$1}")"
+        [ -n "$out" ] && [ "$WG_TRANSFORM" != normal ] && wlr-randr --output "$out" --transform "$WG_TRANSFORM"
+        exec "$@"' wg "$BROWSER" "${CHROMIUM_FLAGS[@]}" "$URL" </dev/null &
+    CAGE_PID=$!
+    echo "cage pid $CAGE_PID transform=$WG_TRANSFORM"
+}
 
-# 3. exit combo watcher (Start+Select held 1s, or Escape)
-python3 "$SCRIPTS/web-game-exit-watcher.py" "$CAGE_PID" 1.0 &
-WATCH_PID=$!
-
-wait "$CAGE_PID"
-echo "cage exited rc=$?"
+for attempt in 1 2 3 4; do
+    wait_drm_free
+    sleep 0.4
+    T0=$(date +%s)
+    start_cage
+    # 3. exit combo watcher (Start+Select held 1s, or Escape)
+    python3 "$SCRIPTS/web-game-exit-watcher.py" "$CAGE_PID" 1.0 &
+    WATCH_PID=$!
+    wait "$CAGE_PID"; RC=$?
+    kill "$WATCH_PID" 2>/dev/null
+    echo "cage exited rc=$RC (attempt $attempt)"
+    # a cage that dies within seconds never got the display (race with the frontend): try again
+    if [ "$RC" -ne 0 ] && [ $(( $(date +%s) - T0 )) -lt 8 ]; then sleep 1.5; continue; fi
+    break
+done
 exit 0
 WGEOF
 
